@@ -126,6 +126,9 @@ TOO_CLOSE_AREA = 35000.0
 # 后退请求冷却 (秒): 防止底盘桥接未就绪时每 0.5s 反复刷请求
 BACK_OFF_COOLDOWN = 2.0
 
+# 后退后面积未明显下降 → 判定为大面积干扰(非近处4cm小球), 忽略并转开扫描
+BACK_OFF_DROP_RATIO = 0.7
+
 class ArmCatchNode(Node):
     def __init__(self):
         super().__init__('arm_catch_node')
@@ -150,6 +153,7 @@ class ArmCatchNode(Node):
         self._ik_busy = False        # IK 计算中, 防止状态机重入
         self._manual_move = False    # 手动目标模式: 只移动到目标位, 不抓取
         self._last_back_off = 0.0    # 上次请求后退时间 (防抖)
+        self._last_back_off_area = None  # 上次后退前的球面积, 用于后退后判定是否大面积干扰
 
         # 底盘协作
         self._chassis_busy = False
@@ -231,6 +235,7 @@ class ArmCatchNode(Node):
             if cx < 0 or cy < 0:
                 self._ball_data = None  # 无球哨兵: 检测节点就绪但当前无球
                 self._ball_area_px = 0.0
+                self._last_back_off_area = None
             else:
                 self._ball_data = (cx, cy, time.time())  # 原子写入
                 self._last_ball_seen_time = time.time()
@@ -354,6 +359,7 @@ class ArmCatchNode(Node):
             if self._ball_area_px > TOO_CLOSE_AREA:
                 self._request_back_off()
                 return
+            self._last_back_off_area = None  # 面积正常, 清除后退对比历史
             self._ik_failed = False  # 清除失败标志
             self._idle_no_ball_time = 0.0
             self._state = 'CENTERING'
@@ -380,10 +386,24 @@ class ArmCatchNode(Node):
             self._enter_sweeping('无球超时')
 
     def _request_back_off(self):
-        """球太近(面积过大): 请求底盘后退, 拉开距离"""
+        """球太近(面积过大): 请求底盘后退, 拉开距离; 后退后面积未降则判定为大面积干扰"""
         now = time.time()
         if now - self._last_back_off < BACK_OFF_COOLDOWN:
             return  # 防抖: 等待上一轮后退执行完
+
+        # 上一次后退后面积仍未明显下降 → 大面积干扰(非近处4cm小球), 忽略并转开扫描
+        if self._last_back_off_area is not None and \
+                self._ball_area_px >= self._last_back_off_area * BACK_OFF_DROP_RATIO:
+            self.get_logger().warn(
+                f'=== 后退后面积未下降 ({self._last_back_off_area:.0f} -> '
+                f'{self._ball_area_px:.0f}px^2), 判定为大面积干扰, 转开扫描找球 ===')
+            self._last_back_off_area = None
+            self._enter_sweeping('大面积干扰')
+            # 短暂忽略球检测, 让机械臂先转过该干扰, 避免扫描立即又锁定同一目标
+            self._sweep_ignore_until = time.time() + INVALID_RESUME_IGNORE
+            return
+
+        self._last_back_off_area = self._ball_area_px
         self._last_back_off = now
         self.get_logger().info(
             f'=== 球面积过大 ({self._ball_area_px:.0f}px^2 > {TOO_CLOSE_AREA:.0f}px^2), '

@@ -28,11 +28,6 @@ install(DIRECTORY launch/
   DESTINATION share/${PROJECT_NAME}/launch
 )
 
-# 安装 rviz 目录
-install(DIRECTORY rviz/
-  DESTINATION share/${PROJECT_NAME}/rviz
-)
-
 # 安装 urdf 目录
 install(DIRECTORY urdf/
   DESTINATION share/${PROJECT_NAME}/urdf

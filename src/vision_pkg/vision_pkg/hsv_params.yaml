@@ -1,5 +1,7 @@
+circ_min: 0.6
 dilate_iter: 0
 erode_iter: 0
+fit_min: 0.7
 h_max: 22
 h_min: 0
 min_area: 339

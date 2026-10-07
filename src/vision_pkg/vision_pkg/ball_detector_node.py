@@ -29,32 +29,41 @@ DEFAULT_MORPH = (0, 0)
 DEFAULT_MIN_AREA = 1000
 
 
+# 校准文件路径: 优先用户目录 (不受重新编译/删除 install 影响), 其次包内默认
+USER_CFG_PATH = os.path.join(os.path.expanduser('~'), '.config', 'vision_pkg', 'hsv_params.yaml')
+PKG_CFG_PATH = os.path.join(os.path.dirname(os.path.realpath(__file__)), 'hsv_params.yaml')
+
+
 def _load_hsv_params():
-    """从 hsv_params.yaml 加载校准参数, 不存在则返回默认值"""
-    cfg_path = os.path.join(os.path.dirname(os.path.realpath(__file__)), 'hsv_params.yaml')
-    if os.path.exists(cfg_path):
+    """加载校准参数: 用户配置 > 包内 yaml > 代码默认值"""
+    for cfg_path in (USER_CFG_PATH, PKG_CFG_PATH):
+        if not os.path.exists(cfg_path):
+            continue
         with open(cfg_path, 'r') as f:
             data = yaml.safe_load(f)
-            if data:
-                h = (data['h_min'], data['h_max'],
-                     data['s_min'], data['s_max'],
-                     data['v_min'], data['v_max'])
-                m = (data.get('erode_iter', 0), data.get('dilate_iter', 0))
-                a = data.get('min_area', 1000)
-                return h, m, a
-    return DEFAULT_HSV, DEFAULT_MORPH, DEFAULT_MIN_AREA
+        if not data:
+            continue
+        keys = ('h_min', 'h_max', 's_min', 's_max', 'v_min', 'v_max')
+        h = tuple(data.get(k, d) for k, d in zip(keys, DEFAULT_HSV))
+        m = (data.get('erode_iter', DEFAULT_MORPH[0]),
+             data.get('dilate_iter', DEFAULT_MORPH[1]))
+        a = data.get('min_area', DEFAULT_MIN_AREA)
+        circ = float(data.get('circ_min', 0.60))
+        fit = float(data.get('fit_min', 0.70))
+        return h, m, a, circ, fit
+    return DEFAULT_HSV, DEFAULT_MORPH, DEFAULT_MIN_AREA, 0.60, 0.70
 
 
 # 加载校准参数
-HSV_THRESH, MORPH_ITER, MIN_AREA = _load_hsv_params()
+HSV_THRESH, MORPH_ITER, MIN_AREA, CIRCULARITY_MIN, INLIER_RATIO_MIN = _load_hsv_params()
 
 # 球直径 / 半径
 BALL_DIAMETER = 0.040          # 球直径 4cm
 BALL_RADIUS = BALL_DIAMETER / 2.0   # 球半径 2cm (表面中心 → 球心补偿)
 
-# 最近球目标锁定迟滞系数: 两球深度相近时, 距离变换全局峰值会在两球间跳变。
-# 只有当新候选峰值比上一帧跟踪球大 TRACK_HYSTERESIS 倍时才切换目标, 避免识别框反复跳。
-TRACK_HYSTERESIS = 1.15
+# ── 形状过滤阈值: CIRCULARITY_MIN / INLIER_RATIO_MIN 从 hsv_params.yaml 校准值读取 ──
+INLIER_TOL = 0.20        # 贴圆容差: 点到拟合圆半径的允许偏差 (半径的 20%)
+MIN_VERTICES = 0         # 多边形逼近最小顶点数: 方块=4, 圆/椭圆≈8~16
 
 # 连续性锁定参数 (image_callback 用): 多球时保持锁定目标, 防止机械臂逼近/转动时目标反复切换
 LOCK_RADIUS_RATIO = 1.5    # 锁定半径 = 上一帧球直径 × 此系数
@@ -64,6 +73,12 @@ LOCK_HOLD_TIME = 1.0       # 目标球暂时丢失(被遮挡/移出)后保持锁
 # 闭运算迭代次数: 先膨胀后腐蚀, 填补球 mask 的小缺口/裂缝
 # (球面反光/颜色不均导致分割缺块, 短轴内切圆半径会偏小, 框只圈住球的一部分)
 CLOSE_ITER = 1
+
+# 找球/对准: 目标贴画面边缘(被截断)时不做形状判定, 等完整进入画面再判
+EDGE_MARGIN = 2          # 贴边判定边距(px): 轮廓 bbox 距画面边小于此值视为被截断
+TOO_BIG_MIN = 211        # 目标太大(≈直径211px, 对应 arm 的 TOO_CLOSE_AREA): 先输出触发后退, 不判形状
+IGNORE_MATCH_RATIO = 0.6 # 非球记忆匹配: 中心距离 < max(r1,r2)*此系数视为同一目标
+IGNORE_EXPIRE_TIME = 5.0 # 非球记忆过期(s): 目标移走后超时清理, 避免永久忽略
 
 
 class BallDetectorNode(Node):
@@ -83,6 +98,7 @@ class BallDetectorNode(Node):
         self._latest_px = None       # 最新像素 (cx, cy)
         self._tracked = None         # 持久锁定目标 (cx, cy, pixel_diameter), 抓完当前球前不切换
         self._tracked_lost_at = None  # 锁定目标丢失时刻 (monotonic), None=未丢失
+        self._ignored = []           # 已忽略的非球目标 [cx, cy, r, last_seen], 同位置不再重复识别
 
         self.image_sub = self.create_subscription(
             Image, '/image_raw', self.image_callback,
@@ -271,6 +287,55 @@ class BallDetectorNode(Node):
             cv2.imshow('Ball Detector', display)
             cv2.waitKey(1)
 
+    # ── 形状判定 (与 hsv_calibrator.py 一致) ──
+
+    @staticmethod
+    def _circularity(cnt):
+        """圆形度: 4π*Area/Perimeter², 1=完美圆, 越接近 0 越不像圆"""
+        area = cv2.contourArea(cnt)
+        peri = cv2.arcLength(cnt, True)
+        if peri <= 0:
+            return 0.0
+        return 4.0 * math.pi * area / (peri * peri)
+
+    @staticmethod
+    def _fit_circle(pts):
+        """最小二乘圆拟合 (Kasa): x²+y² = 2a·x + 2b·y + c → 线性求解圆心/半径。
+        圆穿过轮廓主体, 比 minEnclosingCircle(外接) 对锯齿/噪声/边缘凹口更鲁棒。"""
+        x, y = pts[:, 0], pts[:, 1]
+        A = np.c_[2 * x, 2 * y, np.ones_like(x)]
+        b = x * x + y * y
+        (a, bb, c), *_ = np.linalg.lstsq(A, b, rcond=None)
+        return a, bb, math.sqrt(c + a * a + bb * bb)
+
+    def _circle_inlier_ratio(self, cnt):
+        """圆拟合贴圆比例: 轮廓点到拟合圆的径向偏差小于容差的点占比。
+        球(即使边缘反光挖缺)剩余弧上的点都贴圆 → 比例高;
+        方块/长条大部分点偏离圆 → 比例低。"""
+        if len(cnt) < 5:
+            return 0.0
+        pts = cnt.reshape(-1, 2).astype(np.float64)
+        cx, cy, r = self._fit_circle(pts)
+        if r <= 0:
+            return 0.0
+        dist = np.sqrt((pts[:, 0] - cx) ** 2 + (pts[:, 1] - cy) ** 2)
+        return float(np.mean(np.abs(dist - r) < r * INLIER_TOL))
+
+    @staticmethod
+    def _vertex_count(cnt):
+        """多边形逼近顶点数: 方块→4(有棱角), 三角→3, 圆/椭圆→8~16(平滑)"""
+        peri = cv2.arcLength(cnt, True)
+        if peri <= 0:
+            return 0
+        approx = cv2.approxPolyDP(cnt, 0.04 * peri, True)
+        return len(approx)
+
+    def _is_ball_like(self, cnt):
+        """形状过滤: 圆拟合贴圆比例(主) + 圆形度(辅) + 顶点数"""
+        return (self._circle_inlier_ratio(cnt) >= INLIER_RATIO_MIN and
+                self._circularity(cnt) >= CIRCULARITY_MIN and
+                self._vertex_count(cnt) >= MIN_VERTICES)
+
     def _detect_balls(self, frame):
         """
         检测所有球, 不估算深度。
@@ -301,76 +366,86 @@ class BallDetectorNode(Node):
 
     def _find_balls(self, mask):
         """
-        找所有球。balls[0] 球心用距离变换峰值定位前方球(最近球),
-        半径用外接矩形内切圆 min(w,h)/2 估算; 其余球用 findContours (仅显示)。
-        抓取只需前方球, 前方抓完后后方自然露出, 无需完整分割重叠球。
+        找所有球。颜色分割后按轮廓处理:
+        - 贴画面边缘(被截断) → 不判定, 等目标完整进入画面再判 (避免半张脸误判)
+        - 完整可见 → 形状判定: 球→输出; 非球→忽略并记住, 同位置不再重复识别
+        返回 [(cx, cy, pixel_diameter, (x, y, w, h)), ...] 按像素直径降序(近→远)。
         """
         if cv2.countNonZero(mask) == 0:
+            self._prune_ignored()
             return []
 
-        # 先取外轮廓, 再把轮廓内部填实: 球面反光造成的内部空洞会被填平,
-        # 距离变换峰值就能回到真实球心, 而不是被空洞挤开。
+        # 先取外轮廓, 再把轮廓内部填实: 球面反光造成的内部空洞被填平
         contours, _ = cv2.findContours(mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
         mask_filled = np.zeros(mask.shape, np.uint8)
         cv2.drawContours(mask_filled, contours, -1, 255, cv2.FILLED)
 
-        # 距离变换: 在填实后的 mask 上做, 峰值 = 最大内切圆圆心 = 前方球球心
-        dist = cv2.distanceTransform(mask_filled, cv2.DIST_L2, 5)
-        _, max_val, _, max_loc = cv2.minMaxLoc(dist)
+        # 在填实后的 mask 上重新取轮廓, 逐个判定
+        contours, _ = cv2.findContours(mask_filled, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+        self._prune_ignored()
 
-        cx = float(max_loc[0])
-        cy = float(max_loc[1])
-
-        # 迟滞锁定球心: 两球深度相近时, 全局峰值会在两球间反复跳。
-        if self._tracked is not None:
-            tcx, tcy, td = self._tracked
-            tr = td / 2.0
-            if math.hypot(cx - tcx, cy - tcy) > tr:
-                tx = int(round(tcx))
-                ty = int(round(tcy))
-                h, w = dist.shape
-                if 0 <= tx < w and 0 <= ty < h and dist[ty, tx] > 0:
-                    if max_val <= dist[ty, tx] * TRACK_HYSTERESIS:
-                        cx, cy = tcx, tcy
-
-        # 找包含球心的轮廓, 用外接矩形内切圆半径 min(w,h)/2 作为球半径。
-        # 比纯内切圆(距离变换峰值)圈得全, 比外接圆更抗噪点/斜椭圆。
+        H, W = mask.shape
         balls = []
-        nearest_contour = None
-        radius = 0.0
         for cnt in contours:
             if cv2.contourArea(cnt) < MIN_AREA:
                 continue
-            if cv2.pointPolygonTest(cnt, (cx, cy), False) >= 0:
-                x, y, w, h = cv2.boundingRect(cnt)
-                er = min(w, h) / 2.0
-                if er > radius:
-                    radius = er
-                    nearest_contour = cnt
 
-        if radius > 0:
-            pixel_diameter = 2.0 * radius
-            r = int(round(radius))
-            bx = int(cx) - r
-            by = int(cy) - r
-            balls.append((cx, cy, pixel_diameter, (bx, by, 2 * r, 2 * r)))
-
-        # 其余球: findContours (供 /balls_pixel 显示, 不参与抓取)
-        rest = []
-        nearest_c = (balls[0][0], balls[0][1]) if balls else None
-        for cnt in contours:
-            if nearest_contour is not None and cnt is nearest_contour:
-                continue
-            if cv2.contourArea(cnt) < MIN_AREA:
-                continue
-            if nearest_c is not None and cv2.pointPolygonTest(cnt, nearest_c, False) >= 0:
-                continue
             x, y, w, h = cv2.boundingRect(cnt)
-            (_, er) = cv2.minEnclosingCircle(cnt)
-            rest.append((float(x + w // 2), float(y + h // 2), 2.0 * er, (x, y, w, h)))
-        rest.sort(key=lambda b: b[2], reverse=True)
+            d_est = float(min(w, h))
 
-        return balls + rest
+            # 目标太大(太近的球/大面积干扰) → 先输出触发后退, 不判形状
+            # (太近时反光易让形状残缺, 先退拉开距离, 形状清楚后再判)
+            if d_est >= TOO_BIG_MIN:
+                balls.append((x + w / 2.0, y + h / 2.0, d_est, (x, y, w, h)))
+                continue
+
+            # 贴边小目标(被画面截断且不够大) → 不完整, 不做形状判定, 等它完整进入画面
+            if (x <= EDGE_MARGIN or y <= EDGE_MARGIN or
+                    x + w >= W - EDGE_MARGIN or y + h >= H - EDGE_MARGIN):
+                continue
+
+            # 已忽略的非球目标: 同位置不再重复识别 (刷新其可见时间)
+            ccx, ccy = x + w / 2.0, y + h / 2.0
+            rr = max(w, h) / 2.0
+            if self._is_ignored(ccx, ccy, rr):
+                continue
+
+            # 完整可见且尺寸正常 → 形状判定
+            if not self._is_ball_like(cnt):
+                self._remember_ignored(ccx, ccy, rr)  # 非球: 记住, 之后不再重新识别
+                continue
+
+            pts = cnt.reshape(-1, 2).astype(np.float64)
+            cx, cy, r = self._fit_circle(pts)
+            if r <= 0:
+                continue
+            pixel_diameter = 2.0 * r
+            ri = int(round(r))
+            bx = int(cx) - ri
+            by = int(cy) - ri
+            balls.append((cx, cy, pixel_diameter, (bx, by, 2 * ri, 2 * ri)))
+
+        # 按像素直径降序(近→远), balls[0] = 最近球
+        balls.sort(key=lambda b: b[2], reverse=True)
+        return balls
+
+    def _prune_ignored(self):
+        """清理已过期的非球记忆, 防止目标移走后被永久忽略"""
+        now = time.monotonic()
+        self._ignored = [g for g in self._ignored if now - g[3] < IGNORE_EXPIRE_TIME]
+
+    def _is_ignored(self, cx, cy, r):
+        """判断目标是否与某个已忽略的非球匹配(位置接近视为同一目标)"""
+        now = time.monotonic()
+        for g in self._ignored:
+            if math.hypot(cx - g[0], cy - g[1]) < max(r, g[2]) * IGNORE_MATCH_RATIO:
+                g[3] = now
+                return True
+        return False
+
+    def _remember_ignored(self, cx, cy, r):
+        """记录一个已忽略的非球目标 (同位置后续不再重复识别)"""
+        self._ignored.append([cx, cy, r, time.monotonic()])
 
     # ── 完整3D解算 (仅在 /get_goal 被调用时, 居中完成后) ──
 
