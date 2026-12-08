@@ -11,3 +11,6 @@ __pycache__/
 
 # 其他
 .DS_Store
+
+# 第三方依赖 (ncnn 源码与静态库, 需要本地克隆并编译)
+third_party/

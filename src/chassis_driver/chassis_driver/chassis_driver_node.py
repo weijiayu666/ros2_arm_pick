@@ -14,9 +14,9 @@ import re
 
 
 # ========== 配置 ==========
-# 底盘 BDC 控制板接在 ttyUSB1 (usb-0:1.3)。机械臂接 ttyUSB0 (usb-0:1.1)。
+# 机械臂控制板接在 ttyUSB0 (usb-0:1.3)。底盘接 ttyUSB1 (usb-0:1.1)。
 # 两个 CH340 芯片序列号相同(1a86_USB_Serial), by-id 无法区分, 必须用 by-path。
-DEFAULT_PORT = '/dev/serial/by-path/platform-fd500000.pcie-pci-0000:01:00.0-usb-0:1.3:1.0-port0'
+DEFAULT_PORT = '/dev/serial/by-path/platform-fd500000.pcie-pci-0000:01:00.0-usb-0:1.1:1.0-port0'
 BAUD = 115200
 STATE_RATE = 0.1       # 状态发布频率 (10Hz)
 STATUS_INTERVAL = 2.0  # TEMP/STAT 查询间隔

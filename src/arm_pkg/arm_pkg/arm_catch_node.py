@@ -42,6 +42,9 @@ CENTER_THRESHOLD = 50
 
 # 居中调整间隔 (秒) - 连续追踪, 类似 OpenMV 跟随示例的 50ms 间隔
 CENTER_INTERVAL = 0.1
+# 检测链路延迟余量 (s): /ball_pixel 的到达时间比曝光晚约 0.2~0.3s (推理耗时),
+# 只加 0.08s 会把"运动中途拍的帧"当成停稳帧 → 这里按链路延迟整体后移
+DETECT_LATENCY_MARGIN = 0.25
 
 # 居中步进增益 (像素误差 → 角度步长, °/px)
 CENTER_GAIN = 0.08
@@ -66,13 +69,17 @@ GRIPPER_CATCH_WAIT = 1.0   # 夹爪夹紧
 GRIPPER_OPEN_WAIT  = 1.0   # 夹爪释放
 
 # 居中确认: 首次判定居中后等待此时间, 再取新帧二次确认
-CENTER_CONFIRM_WAIT = 1.0
+CENTER_CONFIRM_WAIT = 1.2
 
 # 居中确认期间球丢失超时: 超过此时间仍无球则回 IDLE (进而触发扫描)
 CONFIRM_LOST_TIMEOUT = 2.0
 
 # 居中追踪期间球丢失超时: 超过此时间仍无球则回 IDLE (进而触发扫描)
 CENTERING_LOST_TIMEOUT = 2.0
+
+# 抓取前距离解算: 只接受停稳之后的新帧, 避免用运动中(模糊/抖动)的直径算深度
+GRASP_FRAME_MAX_AGE = 0.5   # 停稳后检测帧的有效期 (s), 与检测节点目标准入一致
+GRASP_FRAME_TIMEOUT = 1.5   # 等待停稳后新帧的最长时间 (s), 超时放弃本次抓取
 
 # 运动时间 (毫秒) - 发送给下位机, 固件保证在此时间内完成运动
 MOTION_CENTER = 500    # 居中调整: 快速
@@ -84,9 +91,12 @@ MOTION_RESET  = 2000   # 归位: 慢速平滑
 SHAKE_ANGLES = [-90.0, 90.0, 0.0]
 MOTION_SHAKE = 500  # 轴5 单次转动运动时间 (ms)
 
-# 扫描参数 (光栅扫描找球)
-SWEEP_STEP_DEG = 8.0    # 扫描步进 (°)
-SWEEP_INTERVAL = 0.15   # 扫描步进间隔 (s)
+# 扫描参数 (光栅扫描找球): 走一步 → 停稳 → 等一帧新检测 → 判定有无目标 → 下一步
+SWEEP_STEP_DEG = 5.0       # 扫描步进 (°): 需小于球在画面中的视角, 避免两次检测之间跨过目标
+SWEEP_SETTLE = 0.30        # 步进后稳定时间 (s): 等机械臂停稳后再采信检测
+SWEEP_DETECT_WAIT = 0.45   # 稳定后等待一帧新检测的最长时间 (s), 超时按"无目标"继续
+SWEEP_MOVE_MS = 250        # 单步电机运动时间 (ms)
+SWEEP_LINE_MOVE_MS = 600   # 换扫描线时大角度姿态的运动时间 (ms)
 SWEEP_MIN = -90.0
 SWEEP_MAX = 90.0
 
@@ -117,8 +127,14 @@ BEEP_OFF_S = 0.2  # 每次鸣响间隔 (s)
 
 # 底盘调整期间跟踪 (方案A): 0轴+2轴微调, 保持球在画面中间
 # 增益需匹配底盘转弯角速度 (MAX_ANGULAR=0.5rad/s≈28.6°/s): 偏移30px时跟踪角速度≈30°/s
-TRACK_GAIN = 0.10       # 跟踪增益 (°/px)
+TRACK_GAIN = 0.12       # 跟踪增益 (°/px)
 TRACK_THRESHOLD = 20    # 跟踪死区 (px), 比居中阈值更小, 转弯时更早响应
+TRACK_DAMP = 0.7        # 阻尼: 每帧只补偿 70% 偏差, 抑制过冲
+TRACK_STEP_MAX = 8.0    # 单帧最大步长 (°), 防止画面边缘一次甩太多
+
+# 跟踪中球丢失且底盘仍忙的超时 (秒): 超过视为 busy 标志失效, 忽略它回 IDLE 自恢复
+# (底盘丢球后 1.5s 内就会停车确认, 3s 仍忙说明标志异常, 不能让整机一直等)
+TRACKING_LOST_TIMEOUT = 3.0
 
 # 球太近判定: 像素面积超过此值视为面积过大(太近), 请求底盘后退 (35000px^2 ≈ 直径211px)
 TOO_CLOSE_AREA = 35000.0
@@ -128,6 +144,9 @@ BACK_OFF_COOLDOWN = 2.0
 
 # 后退后面积未明显下降 → 判定为大面积干扰(非近处4cm小球), 忽略并转开扫描
 BACK_OFF_DROP_RATIO = 0.7
+
+# 后退后的宽限期 (秒): 这段时间内即使球暂时不可见也不触发扫描
+BACK_OFF_GRACE = 1.5
 
 class ArmCatchNode(Node):
     def __init__(self):
@@ -141,6 +160,9 @@ class ArmCatchNode(Node):
         self._ball_area_px = 0.0      # 最新球的像素面积 (用于判定面积过大/太近)
         self._last_ball_seen_time = 0.0  # 最后一次检测到球的时间 (用于球丢失超时)
         self._pixel_received = False  # 球检测节点是否已就绪 (收到过 /ball_pixel, 含无球哨兵)
+        self._pixel_msg_time = 0.0    # 最近一条 /ball_pixel 的接收时间 (含哨兵), 扫描时判断新帧
+        self._grasp_settle_time = 0.0  # 抓取解算允许的最早检测帧时间 (停稳确认帧)
+        self._solve_wait_start = 0.0   # 进入求解后等待停稳新帧的起始时间
         self._joint_received = False  # 机械臂节点是否已就绪 (收到过 /joint_msg)
         self._center_attempts = 0
         self._state = 'RESETTING'    # 启动先归位, 确保 q4=-91° 与软件角度同步 (修复手眼变换 q4=0° 坐标错)
@@ -157,6 +179,9 @@ class ArmCatchNode(Node):
 
         # 底盘协作
         self._chassis_busy = False
+        self._busy_stale = False     # busy 超时未清除 → 忽略该标志, 不再卡在 TRACKING
+        self._tracking_lost_since = 0.0  # 跟踪中开始丢失球的时间 (0=当前可见)
+        self._track_base = None      # 跟踪基准角(上次实际下发值), 避免 2Hz 回读滞后造成重复叠加/过冲
         self._ik_failed = False      # 上次 IK 是否失败, 用于触发扫描
         self._last_target = None       # 上次 IK 失败的目标坐标 (base_link)
         self.status_pub = self.create_publisher(String, '/arm_status', 10)
@@ -229,6 +254,7 @@ class ArmCatchNode(Node):
 
     def pixel_callback(self, msg: Float32MultiArray):
         self._pixel_received = True
+        self._pixel_msg_time = time.time()
         if len(msg.data) >= 2:
             cx = msg.data[0]
             cy = msg.data[1]
@@ -245,6 +271,10 @@ class ArmCatchNode(Node):
     def _chassis_busy_cb(self, msg: Bool):
         """底盘忙状态回调"""
         self._chassis_busy = msg.data
+        if not msg.data:
+            # 底盘空闲: 清除失效标志, 恢复正常协作
+            self._busy_stale = False
+            self._tracking_lost_since = 0.0
 
     def _publish_status(self):
         """发布当前状态到 /arm_status"""
@@ -263,17 +293,6 @@ class ArmCatchNode(Node):
         z_lo = max(WORKSPACE['z_min'], z_geom_min)
         z_hi = min(WORKSPACE['z_max'], z_geom_max)
         return z_lo <= z <= z_hi
-
-    def _apply_z_comp(self, z_base: float) -> float:
-        """抓取目标 z 分段补偿 (按 cm 分段, 向下补偿), 只用于 IK 目标, 不影响工作范围判断"""
-        z_cm = z_base * 100.0
-        if z_cm < 15.0:
-            comp_cm = 1.4
-        elif z_cm < 20.0:
-            comp_cm = 2.0
-        else:
-            comp_cm = 2.3
-        return z_base - comp_cm / 100.0
 
     def _fail(self, reason: str):
         """统一的失败处理: 回到 IDLE + 通知底盘桥接"""
@@ -329,7 +348,8 @@ class ArmCatchNode(Node):
     def _check_auto_start(self):
         """IDLE 时检测到球 → 开始抓取; 上次 IK 失败且球丢失 → 扫描找球"""
         # 底盘正在移动 → 双轴跟踪保持球居中 (方案A)
-        if self._chassis_busy:
+        # _busy_stale=True 表示 busy 超时未清除, 忽略它继续走后面的正常流程, 避免整机卡死
+        if self._chassis_busy and not self._busy_stale:
             # 关节角未就绪时 current_angles 仍是 [0]*6, 不能跟踪, 等待 arm_joint_node 反馈
             if not self._joint_received:
                 self.get_logger().warn(
@@ -337,6 +357,7 @@ class ArmCatchNode(Node):
                     throttle_duration_sec=2.0)
                 return
             self._state = 'TRACKING'
+            self._tracking_lost_since = 0.0  # 重新开始计时
             self._motor_deadline = 0.0  # 允许立即使用最新帧
             return
 
@@ -357,6 +378,10 @@ class ArmCatchNode(Node):
                     throttle_duration_sec=2.0)
                 return
             if self._ball_area_px > TOO_CLOSE_AREA:
+                # 球可见, 只是太近: 清掉 IK 失败标志, 避免后退后球暂时离开视野时
+                # 被误判为"IK失败且球丢失"而立即扫描
+                self._ik_failed = False
+                self._idle_no_ball_time = 0.0  # 后退后重新计无球超时
                 self._request_back_off()
                 return
             self._last_back_off_area = None  # 面积正常, 清除后退对比历史
@@ -373,6 +398,9 @@ class ArmCatchNode(Node):
         if self._ik_failed:
             if self._chassis_busy:
                 return  # 底盘正在调整, 等待
+            # 刚后退过: 给底盘停稳和球重新进入视野留时间, 不要立刻扫描
+            if time.time() - self._last_back_off < BACK_OFF_GRACE:
+                return
             # 底盘已完成, 球仍不可见 → 0轴扫描找球
             self._enter_sweeping('IK 失败, 底盘调整完成')
             return
@@ -430,7 +458,7 @@ class ArmCatchNode(Node):
         self._sweep_joint2 = joint2
         self._sweep_dir = 1 if start_ang < 0 else -1
         self._sweep_target = SWEEP_MAX if start_ang < 0 else SWEEP_MIN
-        self._sweep_last_step = 0.0
+        self._sweep_last_step = time.time()  # 大角度换线也要先停稳再判定
         self.get_logger().info(
             f'扫描第 {self._sweep_line + 1}/{len(RASTER_LINES)} 条线: '
             f'0轴 {start_ang:.0f}°→{self._sweep_target:.0f}°, 关节2={joint2:.0f}°')
@@ -440,7 +468,7 @@ class ArmCatchNode(Node):
         ang[2] = self._sweep_joint2
         cmd = ArmJointAngles()
         cmd.angles = [math.radians(a) for a in ang] + [self.current_angles[5]]
-        cmd.motion_time_ms = MOTION_CENTER
+        cmd.motion_time_ms = SWEEP_LINE_MOVE_MS
         self.cmd_pub.publish(cmd)
 
     def _do_centering(self):
@@ -500,8 +528,8 @@ class ArmCatchNode(Node):
         cmd.motion_time_ms = int(CENTER_INTERVAL * 1000)  # 运动时间 = 更新间隔
         self.cmd_pub.publish(cmd)
 
-        # 设置截止时间: 电机运动(100ms) + 摄像头采集+处理余量(~80ms)
-        self._motor_deadline = time.time() + CENTER_INTERVAL + 0.08
+        # 设置截止时间: 电机运动(100ms) + 检测链路延迟余量(约250ms)
+        self._motor_deadline = time.time() + CENTER_INTERVAL + DETECT_LATENCY_MARGIN
 
     def _do_centering_confirm(self):
         """居中确认: 等待电机停稳后取新帧二次确认, 防止过冲误判"""
@@ -528,6 +556,9 @@ class ArmCatchNode(Node):
 
         if abs(dx) <= CENTER_THRESHOLD and abs(dy) <= CENTER_THRESHOLD:
             self.get_logger().info(f'✅ 二次确认居中 (dx={dx:.0f} dy={dy:.0f}px) → 请求目标')
+            # 记录这张"停稳后"的帧, 抓取距离只允许用不早于它的检测
+            self._grasp_settle_time = px_time
+            self._solve_wait_start = 0.0
             self._state = 'SOLVING'
         else:
             self.get_logger().info(f'❌ 居中未通过 (dx={dx:.0f} dy={dy:.0f}px) → 继续调整')
@@ -543,15 +574,38 @@ class ArmCatchNode(Node):
             self.get_logger().info('底盘就位 → 回到 IDLE 重新判断')
             self._state = 'IDLE'
             self._motor_deadline = 0.0
+            self._track_base = None   # 下次跟踪重新以当时的关节角为基准
             return
 
         data = self._ball_data
         if data is None:
+            # 球丢失: 先保持姿态等底盘停; 超过 TRACKING_LOST_TIMEOUT 仍 busy,
+            # 说明 busy 标志异常 (正常丢球底盘 1.5s 内就会停车), 忽略它回 IDLE 自恢复
+            if self._tracking_lost_since == 0.0:
+                self._tracking_lost_since = time.time()
+            elif time.time() - self._tracking_lost_since > TRACKING_LOST_TIMEOUT:
+                self.get_logger().warn(
+                    f'跟踪中球丢失超过 {TRACKING_LOST_TIMEOUT:.0f}s 且底盘仍忙, '
+                    f'忽略 busy 标志回 IDLE 自恢复')
+                self._busy_stale = True
+                self._tracking_lost_since = 0.0
+                self._track_base = None
+                self._state = 'IDLE'
+                self._motor_deadline = 0.0
+                self._publish_status()
             return  # 球丢失, 保持当前姿态, 等底盘停
+
+        self._tracking_lost_since = 0.0  # 球可见, 清除丢失计时
 
         cx, cy, px_time = data
         if px_time < self._motor_deadline:
             return  # 电机运动中途的帧, 忽略
+
+        # 基准用"上次下发的角度"而不是 current_angles:
+        # current_angles 来自 2Hz 的 /joint_msg, 最多滞后 0.5s, 用它做基准会把
+        # 已经生效的修正重复叠加, 是过冲的主要原因
+        if self._track_base is None:
+            self._track_base = [math.degrees(a) for a in self.current_angles[:5]]
 
         dx = cx - 313.9   # 光心 CX
         dy = cy - 232.6   # 光心 CY
@@ -560,28 +614,27 @@ class ArmCatchNode(Node):
         if abs(dx) <= TRACK_THRESHOLD and abs(dy) <= TRACK_THRESHOLD:
             return
 
-        # 微调 (0轴控制水平, 2轴控制俯仰), 步幅无上限, 由增益决定速度
+        # 微调 (0轴控制水平, 2轴控制俯仰): 阻尼 + 单帧上限
         step0 = 0.0
         step2 = 0.0
-        if dx < -TRACK_THRESHOLD:
-            step0 = abs(dx) * TRACK_GAIN
-        elif dx > TRACK_THRESHOLD:
-            step0 = -abs(dx) * TRACK_GAIN
-        if dy < -TRACK_THRESHOLD:
-            step2 = -abs(dy) * TRACK_GAIN
-        elif dy > TRACK_THRESHOLD:
-            step2 = abs(dy) * TRACK_GAIN
+        if abs(dx) > TRACK_THRESHOLD:
+            step0 = -math.copysign(
+                min(abs(dx) * TRACK_GAIN * TRACK_DAMP, TRACK_STEP_MAX), dx)
+        if abs(dy) > TRACK_THRESHOLD:
+            step2 = math.copysign(
+                min(abs(dy) * TRACK_GAIN * TRACK_DAMP, TRACK_STEP_MAX), dy)
 
-        ang = [math.degrees(a) for a in self.current_angles[:5]]
+        ang = list(self._track_base)
         ang[0] = max(-120.0, min(120.0, ang[0] + step0))
         ang[2] = max(-135.0, min(135.0, ang[2] + step2))
+        self._track_base = ang   # 记录实际下发角, 下一帧在此基础上继续
 
         cmd = ArmJointAngles()
         cmd.angles = [math.radians(a) for a in ang] + [self.current_angles[5]]
         cmd.motion_time_ms = int(CENTER_INTERVAL * 1000)
         self.cmd_pub.publish(cmd)
 
-        self._motor_deadline = time.time() + CENTER_INTERVAL + 0.08
+        self._motor_deadline = time.time() + CENTER_INTERVAL + DETECT_LATENCY_MARGIN
         self.get_logger().info(
             f'跟踪: dx={dx:.0f} dy={dy:.0f}px → 0轴{step0:+.1f}° 2轴{step2:+.1f}°'
         )
@@ -589,21 +642,27 @@ class ArmCatchNode(Node):
     # ── 光栅扫描: 4 条线找球 ──
 
     def _do_sweeping(self):
-        """光栅扫描: 每条线 0 轴从起始扫到目标, 关节2 固定为该线角度"""
+        """光栅扫描: 走一步 → 停稳 → 等一帧新检测 → 判定有无目标 → 下一步"""
         now = time.time()
 
-        # 检测到球 → 停止扫描, 进入居中 (恢复扫描后短暂忽略, 让机械臂先离开无效目标)
-        if self._ball_data is not None and time.time() - self._ball_data[2] < 0.3 \
-                and time.time() >= self._sweep_ignore_until:
-            self.get_logger().info(
-                f'扫描中检测到球! 0轴={self._sweep_angle:.0f}°, '
-                f'关节2={self._sweep_joint2:.0f}°')
-            self._ik_failed = False
-            self._state = 'CENTERING'
-            self._center_attempts = 0
-            self._center_ang0 = math.degrees(self.current_angles[0])
-            self._center_ang2 = math.degrees(self.current_angles[2])
-            return
+        # 步进后先停稳, 只采信"停稳之后到达"的检测 (含无球哨兵), 避免运动模糊/旧帧误判
+        if now >= self._sweep_ignore_until and self._sweep_last_step > 0.0:
+            since = now - self._sweep_last_step
+            if since < SWEEP_SETTLE:
+                return
+            fresh = self._pixel_msg_time >= self._sweep_last_step + SWEEP_SETTLE * 0.8
+            if fresh and self._ball_data is not None:
+                self.get_logger().info(
+                    f'扫描中确认目标! 0轴={self._sweep_angle:.0f}°, '
+                    f'关节2={self._sweep_joint2:.0f}°')
+                self._ik_failed = False
+                self._state = 'CENTERING'
+                self._center_attempts = 0
+                self._center_ang0 = math.degrees(self.current_angles[0])
+                self._center_ang2 = math.degrees(self.current_angles[2])
+                return
+            if not fresh and since < SWEEP_SETTLE + SWEEP_DETECT_WAIT:
+                return  # 还没等到停稳后的那一帧, 继续等
 
         # 当前扫描线扫完 → 进入下一条线; 全部扫完则失败
         line_done = (self._sweep_dir == 1 and self._sweep_angle >= self._sweep_target) or \
@@ -616,10 +675,7 @@ class ArmCatchNode(Node):
                 self._start_sweep_line()
             return
 
-        # 步进
-        if now - self._sweep_last_step < SWEEP_INTERVAL:
-            return
-
+        # 走一步后停车, 下一步由上面的"停稳+新帧确认"流程决定
         self._sweep_angle += SWEEP_STEP_DEG * self._sweep_dir
         if self._sweep_angle > SWEEP_MAX:
             self._sweep_angle = SWEEP_MAX
@@ -634,7 +690,7 @@ class ArmCatchNode(Node):
         ang[2] = self._sweep_joint2
         cmd = ArmJointAngles()
         cmd.angles = [math.radians(a) for a in ang] + [self.current_angles[5]]
-        cmd.motion_time_ms = int(SWEEP_INTERVAL * 1000)
+        cmd.motion_time_ms = SWEEP_MOVE_MS
         self.cmd_pub.publish(cmd)
 
         self.get_logger().info(
@@ -650,7 +706,7 @@ class ArmCatchNode(Node):
         self._sweep_base_angles = [0.0, 0.0, -3.0, -91.0, 0.0]
         # 0轴从当前位置继续按原方向扫, 不回起点 (避免当前扫描线内再次扫到同一无效目标)
         self._sweep_angle = math.degrees(self.current_angles[0])
-        self._sweep_last_step = 0.0
+        self._sweep_last_step = time.time()  # 重新开始: 等这一步停稳后再判定
         # 短暂忽略球检测, 让机械臂转过当前目标 (居中后球位于画面中心)
         self._sweep_ignore_until = time.time() + INVALID_RESUME_IGNORE
         # 立即发送继续扫描指令 (0轴当前角 + 关节2不变)
@@ -708,9 +764,24 @@ class ArmCatchNode(Node):
             self.get_logger().warn(f'蜂鸣器鸣响失败: {e}')
 
     def _do_solving(self):
-        """求解阶段: 请求 /get_goal → IK"""
+        """求解阶段: 确认拿到停稳后的新帧 → 请求 /get_goal → IK"""
         if self._ik_busy:
             return  # IK 正在计算中, 防止重复提交
+
+        now = time.time()
+        if self._solve_wait_start <= 0.0:
+            self._solve_wait_start = now
+
+        # 抓取距离必须来自"停稳之后"的检测帧: 运动中的模糊/抖动会让直径偏大或偏小
+        data = self._ball_data
+        frame_ok = (data is not None
+                    and data[2] >= self._grasp_settle_time
+                    and now - data[2] <= GRASP_FRAME_MAX_AGE)
+        if not frame_ok:
+            if now - self._solve_wait_start > GRASP_FRAME_TIMEOUT:
+                self._fail('抓取前未等到停稳后的有效检测帧')
+            return  # 等新帧, 不提交求解
+
         self._ik_busy = True
 
         # 调用 /get_goal 服务获取完整3D目标 (复用客户端)
@@ -740,11 +811,21 @@ class ArmCatchNode(Node):
 
         self._last_target = np.array([resp.goal.x, resp.goal.y, resp.goal.z])
         target = self._last_target.copy()
-        raw_z = float(target[2])  # 原始识别 z, 用于 y 补偿判断
 
-        # 检查工作范围 (半球形: 水平径向 + z 随 r 收缩), 用原始 z (不含补偿)
+        # 检查工作范围 (半球形: 水平径向 + z 随 r 收缩)
+        # 注意: 单目测距在远距离会让 y/z 同步偏大 (实测 z≈0.5*y), 若先判 z 过高再"忽略目标",
+        # 远球就会一直只扫描不动车。必须先判水平距离太远 → 请求底盘靠近, 靠近后 z 会自然回落。
         z = target[2]
-        # 1) z 过高 (球太高) → 底盘无法调整高度 → 忽略目标继续扫描
+        r = math.sqrt(target[0] ** 2 + target[1] ** 2)
+        # 1) 水平距离太远 (超出臂展) → 底盘前进可解决 → 调整底盘
+        if r > WORKSPACE['r_max']:
+            self._ik_busy = False
+            self._fail(
+                f'目标水平距离太远: [{target[0]*100:.0f}, {target[1]*100:.0f}, {z*100:.0f}] cm '
+                f'(r={r*100:.0f}cm)'
+            )
+            return
+        # 2) z 过高 (球太高) → 底盘无法调整高度 → 忽略目标继续扫描
         if z > WORKSPACE['z_max']:
             self._ik_busy = False
             self._resume_sweeping_after_invalid(
@@ -752,30 +833,26 @@ class ArmCatchNode(Node):
                 f'(上限 {WORKSPACE["z_max"]*100:.0f}cm)'
             )
             return
-        # 2) z 过低 (球太低) → 强制夹到最低可达高度 z_min, 不忽略目标, 继续 IK
+        # 3) z 过低 (球太低) → 强制夹到最低可达高度 z_min, 不忽略目标, 继续 IK
         if z < WORKSPACE['z_min']:
             self.get_logger().warn(
                 f'目标 z 过低 ({z*100:.1f}cm), 强制夹到最低可达高度 {WORKSPACE["z_min"]*100:.0f}cm')
             z = WORKSPACE['z_min']
             target[2] = z
-        # 3) 水平距离太远 (半球几何超) → 底盘前进可解决 → 调整底盘
+        # 4) 半球几何约束 (z 随 r 收缩) 仍不满足 → 底盘靠近可放宽 z_hi → 调整底盘
         if not self._in_workspace(target[0], target[1], target[2]):
             self._ik_busy = False
-            r = math.sqrt(target[0] ** 2 + target[1] ** 2)
             self._fail(
-                f'目标水平距离太远: [{target[0]*100:.0f}, {target[1]*100:.0f}, {z*100:.0f}] cm '
+                f'目标超出可达半球: [{target[0]*100:.0f}, {target[1]*100:.0f}, {z*100:.0f}] cm '
                 f'(r={r*100:.0f}cm)'
             )
             return
 
-        # 抓取目标 z 分段补偿 (只影响 IK 解算目标, 不影响上面的范围判断)
-        target[2] = self._apply_z_comp(target[2])
+        # 抓取目标 y 补偿: 向前伸 0.5cm (只影响 IK 目标, 不影响工作范围判断与视觉)
+        target[1] += 0.005
 
-        # 原始识别 z < 0 时, 末端 y 额外补偿 -2cm (只影响末端夹取位置, 不触发底盘调整, 不影响视觉)
-        if raw_z < 0.0:
-            target[1] -= 0.02
-            self.get_logger().info(
-                f'原始 z={raw_z*100:.1f}cm < 0, 末端 y 补偿 -2cm (仅影响抓取位置)')
+        # 抓取目标 z 补偿: 统一向下 1cm (只影响 IK 目标, 不影响工作范围判断与视觉)
+        target[2] -= 0.01
 
         q_start = [float(a) for a in self.current_angles[:5]]
         self.get_logger().info(

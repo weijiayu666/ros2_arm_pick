@@ -80,8 +80,8 @@ class ArmJointNode(Node):
     def __init__(self):
         super().__init__('arm_joint_node')
 
-        self.declare_parameter('serial_port', '/dev/serial/by-path/platform-fd500000.pcie-pci-0000:01:00.0-usb-0:1.1:1.0-port0')
-        self.declare_parameter('angle_read_rate', 2.0)  # 关节角实时读取频率 (Hz)
+        self.declare_parameter('serial_port', '/dev/serial/by-path/platform-fd500000.pcie-pci-0000:01:00.0-usb-0:1.3:1.0-port0')
+        self.declare_parameter('angle_read_rate', 5.0)  # 关节角实时读取频率 (Hz)
 
         # 当前角度值 (弧度) - 来自下位机 $GAA! 真实反馈
         self.current_angles = [0.0] * SERVO_NUM
@@ -200,6 +200,10 @@ class ArmJointNode(Node):
                 deg = pos * 180.0 / math.pi
                 limit = ANGLE_LIMITS.get(i, 135.0)
                 deg = max(-limit, min(limit, deg))
+                # 乐观更新: 立即采用指令角, 不等 2Hz 的 $GAA 回读。
+                # 否则跟踪过程中正运动学会用滞后 0.5s 的角度, 导致 /ball_pos
+                # 的 y/z 偏差数厘米, 底盘因此多走一段。
+                self.current_angles[i] = math.radians(deg)
                 angle_deci = int(deg * 10)
                 if motion_time > 0:
                     cmd = f"$SA:{i},{angle_deci},{motion_time}!"

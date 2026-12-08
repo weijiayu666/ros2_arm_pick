@@ -26,25 +26,35 @@ X_TOLERANCE = 0.10    # x 对准容差 (±10cm)
 ARM_REACH = 0.34      # 臂长/可达半径 (m)
 ARM_Z_CENTER = 0.056  # joint1 高度, 半球球心 z (m)
 ARRIVE_MARGIN = 0.01  # 到位时 r 相对可达半径的安全余量 (m)
+ARRIVE_TOL = 0.03     # 到位容差: 距理想抓取 y_target 的 3cm 内算到位
+                      # (只按可达半径判断时, r=31cm 虽在 34cm 臂展内仍可能 IK 无解)
 
 # ── 两档固定速度 (开环 PWM 标定) ──
-FAST_LINEAR = 0.18    # 快速档 (m/s): duty=0.5 → 54cm/3s
-SLOW_LINEAR = 0.047   # 慢速档 (m/s): duty=0.2 → 14cm/3s
+FAST_LINEAR = 0.0329  # 快速档: 暂与慢速档一致 (检测 2~3Hz, 高速易过冲)
+SLOW_LINEAR = 0.0329  # 慢速档 (m/s): 原 0.047 × 0.7
 GEAR_SWITCH = 0.35    # |y-目标| 超过此值用快速档, 否则慢速档
+
+# ── 快到位蠕动 ──
+# 底盘是开环计时控制, 实际速度与模型有偏差(实测约 +30%), 走半程会冲过头。
+# 偏差进入 CREEP_ERR 后改为固定时长(0.5s)小步: 走一段 → 停车 → 稳定重测。
+CREEP_ERR = 0.10      # 剩余偏差小于此值 (m) 进入蠕动
+CREEP_TIME = 0.5      # 蠕动单步持续时间 (s)
 
 # ── 转向 ──
 KP_X = 3.0
-MAX_ANGULAR = 0.50
+MAX_ANGULAR = 0.35  # 转向上限 (rad/s): 检测 2~3Hz, 0.5 易转过头, 0.25 太慢
 
 # ── 时序 ──
 SETTLE_TIME = 1.0         # 停下后等待稳定 (s)
-BALL_LOST_TIMEOUT = 0.5   # 球丢失容忍 (s)
+ALIGN_SETTLE_TIME = 0.15  # 对准完成→起步直行前的停车稳定时间 (s): 等旋转惯性停下, 避免边转边走导致偏航
+BALL_LOST_TIMEOUT = 1.5   # 球丢失容忍 (s): 检测约 5~7Hz, 单次漏检 0.2s, 连漏数帧需 1.5s 才判丢
+LOST_CONFIRM_TIME = 1.0   # 行进间球丢失: 停车原地确认时间 (s), 确认后仍无球才判定丢失并重新扫描
 MOVE_MAX_TIME = 8.0       # 单步移动超时上限 (s)
 MAX_ITER = 12             # 二分逼近最大迭代次数
 
 # ── 球太近后退 ──
 BACK_OFF_DISTANCE = 0.05  # 球面积过大(太近)时后退距离 (m)
-BACK_OFF_SPEED = 0.18     # 后退速度 (m/s), 复用快速档
+BACK_OFF_SPEED = 0.18     # 后退速度 (m/s): 独立于两档前进速度, 未随 0.7 缩放
 
 
 class ChassisArmBridge(Node):
@@ -53,8 +63,12 @@ class ChassisArmBridge(Node):
     def __init__(self):
         super().__init__('chassis_arm_bridge')
 
+        # 速度调节因子: 缩放前进/转弯 (后退固定 BACK_OFF_SPEED), 运行时可用
+        #   ros2 param set /chassis_arm_bridge speed_scale 1.5
+        self.declare_parameter('speed_scale', 1.2)
+
         # ── 内部状态 ──
-        self._state = 'IDLE'  # IDLE | ALIGN_X | MOVE_Y | SETTLE | BACK_OFF
+        self._state = 'IDLE'  # IDLE | ALIGN_X | ALIGN_SETTLE | MOVE_Y | SETTLE | CONFIRM_LOST | BACK_OFF
         self.arm_state = ''
         self.arm_prev_state = ''
         self.chassis_online = False
@@ -71,8 +85,11 @@ class ChassisArmBridge(Node):
         self._cur_gear = 'slow'      # 当前挡位: 'fast' 快速挡 / 'slow' 慢速挡
         self._move_deadline = 0.0
         self._settle_deadline = 0.0
+        self._lost_confirm_deadline = 0.0  # 球丢失原地确认截止时刻
+        self._align_settle_deadline = 0.0  # 对准完成后停车稳定截止时刻
         self._y_target = Y_TARGET  # 当前逼近目标 y (根据球高度 z 动态调整)
         self._r_max = Y_TARGET     # 机械臂实际可达半径 (由球高 z 算出), 用于到位判断
+        self._busy_release_deadline = 0.0  # 失败回 IDLE 后, busy 的释放确认截止时刻
 
         # ── 订阅 ──
         self.arm_status_sub = self.create_subscription(
@@ -97,7 +114,8 @@ class ChassisArmBridge(Node):
         # ── 定时器 (20Hz) ──
         self._timer = self.create_timer(0.05, self._state_machine)
 
-        self.get_logger().info('底盘桥接已启动 (离散二分逼近)')
+        self.get_logger().info(
+            f'底盘桥接已启动 (离散二分逼近), speed_scale={self._speed_scale():.2f}')
 
     # ═══════════════════════════════════════════
     # 回调
@@ -113,20 +131,36 @@ class ChassisArmBridge(Node):
         if self.arm_prev_state != 'SOLVING' and self.arm_state == 'SOLVING':
             self.set_busy(True)
 
-        # 成功离开 SOLVING (进入 GRASPING): 清除 busy, 否则抓取完成后 busy 永久滞留 True,
-        # arm_catch_node._check_auto_start() 会一直 return, 无法开始第二次抓取
+        # 离开 SOLVING 时的 busy 处理:
+        #  - 成功进入 GRASPING → 立即清 busy
+        #  - 失败回 IDLE → 紧接着可能收到 /ik_fail_target 触发底盘调整, 先保留 busy;
+        #    若 0.5s 内没有开始调整(如 /get_goal 过期且无失败坐标), 由定时器清掉,
+        #    否则 arm_catch_node 会永远停在 TRACKING 等待, 整机假死
         if self.arm_prev_state == 'SOLVING' and self.arm_state == 'GRASPING':
             self.set_busy(False)
+            self._busy_release_deadline = 0.0
+        elif self.arm_prev_state == 'SOLVING' and self.arm_state == 'IDLE':
+            self._busy_release_deadline = time.time() + 0.5
 
     def _fail_target_cb(self, msg: Float32MultiArray):
         if len(msg.data) >= 3:
             self._fail_target = [float(msg.data[0]), float(msg.data[1]), float(msg.data[2])]
             # 根据目标高度 z 动态计算底盘应靠近到的 y (半球可达约束: r<=sqrt(reach²-(z-z_center)²))
+            x = self._fail_target[0]
+            y = self._fail_target[1]
             z = self._fail_target[2]
-            dz = z - ARM_Z_CENTER
-            r_max = math.sqrt(max(0.0, ARM_REACH**2 - dz**2)) if abs(dz) < ARM_REACH else 0.0
-            self._r_max = r_max
-            self._y_target = min(Y_TARGET, max(0.08, r_max * 0.9))  # 需要靠近时减小, 上限保持默认 20cm
+            r = math.hypot(x, y)
+            if r > ARM_REACH:
+                # 目标在臂展之外: 单目测距在远距离会把 y/z 一起放大 (实测 z≈0.5*y),
+                # 这时的 z 不可信, 若用它反推可达半径会把目标距离压到 8cm, 导致底盘过度靠近。
+                # 先用默认抓取距离 (20cm) 靠近, 等 z 随距离变小再按真实高度修正。
+                self._r_max = Y_TARGET
+                self._y_target = Y_TARGET
+            else:
+                dz = z - ARM_Z_CENTER
+                r_max = math.sqrt(max(0.0, ARM_REACH**2 - dz**2)) if abs(dz) < ARM_REACH else 0.0
+                self._r_max = r_max
+                self._y_target = min(Y_TARGET, max(0.08, r_max * 0.9))  # 需要靠近时减小, 上限保持默认 20cm
             self.get_logger().info(
                 f'arm 目标坐标 (base_link): x={self._fail_target[0]*100:.0f}cm '
                 f'y={self._fail_target[1]*100:.0f}cm z={self._fail_target[2]*100:.0f}cm, '
@@ -160,6 +194,7 @@ class ChassisArmBridge(Node):
             return
         self.get_logger().info(f'收到后退请求, 后退 {dist * 100:.0f}cm')
         self.set_busy(True)
+        # 后退不受 speed_scale 影响, 固定 BACK_OFF_SPEED
         self._cur_linear = -BACK_OFF_SPEED
         self._move_deadline = time.time() + dist / BACK_OFF_SPEED
         self._state = 'BACK_OFF'
@@ -173,21 +208,36 @@ class ChassisArmBridge(Node):
         return self._ball_pos is not None and (time.time() - self._ball_pos[3]) < BALL_LOST_TIMEOUT
 
     def _in_work_range(self):
-        """用实时球坐标做水平距离判断: r=√(x²+y²) ≤ 实际可达半径(留余量)"""
+        """用实时球坐标做水平距离判断: r=√(x²+y²) 进入可达半径且接近目标 y
+
+        只按 r_max 判断会让"几何可达但 IK 解不出"的情况直接判完成(底盘不动),
+        因此加上 y_target + ARRIVE_TOL 的约束, 保证臂不必接近满伸。
+        """
         if self._ball_pos is None:
             return False
         x = self._ball_pos[0]
         y = self._ball_pos[1]
         r = math.sqrt(x * x + y * y)
-        return r <= self._r_max - ARRIVE_MARGIN
+        limit = min(self._r_max - ARRIVE_MARGIN, self._y_target + ARRIVE_TOL)
+        return r <= limit
 
     def _state_machine(self):
+        # busy 释放确认: 失败回 IDLE 后 0.5s 内仍无底盘调整 → 清 busy
+        if self._busy_release_deadline and time.time() >= self._busy_release_deadline:
+            self._busy_release_deadline = 0.0
+            if self._state == 'IDLE':
+                self.set_busy(False)
+
         if self._state == 'ALIGN_X':
             self._do_align_x()
+        elif self._state == 'ALIGN_SETTLE':
+            self._do_align_settle()
         elif self._state == 'MOVE_Y':
             self._do_move_y()
         elif self._state == 'SETTLE':
             self._do_settle()
+        elif self._state == 'CONFIRM_LOST':
+            self._do_confirm_lost()
         elif self._state == 'BACK_OFF':
             self._do_back_off()
 
@@ -202,6 +252,9 @@ class ChassisArmBridge(Node):
             self._reset()
             return
 
+        # 底盘开始调整: 占住 busy, 调整期间 arm 只做跟踪, 不能重新居中/抓取
+        self._busy_release_deadline = 0.0
+        self.set_busy(True)
         self._iter = 0
         self.get_logger().info('开始底盘二分逼近')
         self._state = 'ALIGN_X'
@@ -209,8 +262,8 @@ class ChassisArmBridge(Node):
     def _do_align_x(self):
         """先左右对准球 (x→0)"""
         if not self._ball_fresh():
-            self.get_logger().warn('对准阶段球丢失, 停止')
-            self._reset()
+            self.get_logger().warn('对准阶段球丢失, 停车原地确认')
+            self._enter_confirm_lost()
             return
 
         x = self._ball_pos[0]
@@ -218,12 +271,39 @@ class ChassisArmBridge(Node):
 
         # 未对准 → 持续转向
         if abs(x - X_TARGET) > X_TOLERANCE:
-            angular = max(-MAX_ANGULAR, min(MAX_ANGULAR, -(x - X_TARGET) * KP_X))
+            angular = max(-MAX_ANGULAR, min(MAX_ANGULAR, -(x - X_TARGET) * KP_X)) \
+                * self._speed_scale()
             self.send_chassis_cmd(0.0, angular)
             return
 
-        # 已对准 → 停止转向, 走 y 半程
+        # 已对准 → 停止转向, 先停车稳定 (等旋转惯性停下) 再走 y 半程
         self.stop_chassis()
+        self._align_settle_deadline = time.time() + ALIGN_SETTLE_TIME
+        self._state = 'ALIGN_SETTLE'
+
+    def _do_align_settle(self):
+        """对准完成后停车稳定 ALIGN_SETTLE_TIME, 再起步直行
+
+        不停车直接前进时, 底盘仍在旋转惯性中, 前进方向是斜的 → 车偏航。
+        停车指令已在进入本状态时发出, 稳定期间不再重复下发, 避免刷满串口。
+        """
+        if time.time() < self._align_settle_deadline:
+            return
+
+        if not self._ball_fresh():
+            self.get_logger().warn('对准稳定期间球丢失, 停车原地确认')
+            self._enter_confirm_lost()
+            return
+
+        x = self._ball_pos[0]
+        y = self._ball_pos[1]
+
+        # 稳定期间若残余转动把球带出容差 → 重新对准, 不带着航向误差起步
+        if abs(x - X_TARGET) > X_TOLERANCE:
+            self.get_logger().info(
+                f'稳定后仍未对准 (x={x*100:.0f}cm), 重新对准')
+            self._state = 'ALIGN_X'
+            return
 
         if self._in_work_range():
             self.get_logger().info(f'已进入工作范围 (r={math.sqrt(x*x + y*y)*100:.0f}cm), 完成')
@@ -233,14 +313,21 @@ class ChassisArmBridge(Node):
         self._start_move_y(y)
 
     def _start_move_y(self, y):
-        """计算并开始走当前 y 偏差的一半"""
+        """计算并开始移动: 远处走偏差一半, 快到位时改为固定 0.5s 小步"""
         err = y - self._y_target
-        distance = err / 2.0                     # 走偏差一半
-        speed = FAST_LINEAR if abs(err) > GEAR_SWITCH else SLOW_LINEAR
+        base = FAST_LINEAR if abs(err) > GEAR_SWITCH else SLOW_LINEAR
+        speed = base * self._speed_scale()
         direction = 1.0 if err > 0 else -1.0
+        creep = abs(err) <= CREEP_ERR
+        if creep:
+            # 快到位: 固定走 CREEP_TIME 秒, 不依赖速度标定; 停下稳定后重新测位置
+            duration = CREEP_TIME
+            distance = math.copysign(speed * duration, err)
+        else:
+            distance = err / 2.0                 # 走偏差一半
+            duration = min(abs(distance) / speed, MOVE_MAX_TIME)
         self._cur_linear = direction * speed
         self._cur_gear = 'fast' if abs(err) > GEAR_SWITCH else 'slow'
-        duration = min(abs(distance) / speed, MOVE_MAX_TIME)
 
         self._iter += 1
         if self._iter > MAX_ITER:
@@ -251,19 +338,18 @@ class ChassisArmBridge(Node):
         self._move_deadline = time.time() + duration
         self._state = 'MOVE_Y'
         self.get_logger().info(
-            f'第 {self._iter} 步: y={y*100:.0f}cm, 走 {distance*100:.1f}cm, '
-            f'档位 {"快" if speed > 0.1 else "慢"} ({speed:.3f}m/s), 用时 {duration:.2f}s'
+            f'第 {self._iter} 步: y={y*100:.0f}cm, 走 {distance*100:.1f}cm'
+            f'{"(蠕动)" if creep else ""}, '
+            f'档位 {self._cur_gear} ({speed:.3f}m/s), 用时 {duration:.2f}s'
         )
         self.send_chassis_cmd(self._cur_linear, 0.0)
 
     def _do_move_y(self):
-        """走半程: 实时球坐标提前停止 (分挡位) + 球丢失立刻停 + 计时兜底"""
-        # 球检测不到 → 立刻停止前进 (不再继续盲走), 进入稳定重测(丢失则触发扫描)
+        """走半程: 实时球坐标提前停止 (分挡位) + 球丢失停车原地确认 + 计时兜底"""
+        # 球检测不到 → 立刻停车, 原地确认 (不再继续盲走)
         if not self._ball_fresh():
-            self.get_logger().warn('前进中球丢失, 立刻停止')
-            self.stop_chassis()
-            self._settle_deadline = time.time() + SETTLE_TIME
-            self._state = 'SETTLE'
+            self.get_logger().warn('前进中球丢失, 立刻停车原地确认')
+            self._enter_confirm_lost()
             return
 
         # 球新鲜 → 分挡位实时提前停
@@ -317,6 +403,26 @@ class ChassisArmBridge(Node):
         # 未到位 → 回到对准, 继续下一轮二分
         self._state = 'ALIGN_X'
 
+    def _enter_confirm_lost(self):
+        """球丢失: 立刻停车, 进入原地确认 (不继续盲走)"""
+        self.stop_chassis()
+        self._lost_confirm_deadline = time.time() + LOST_CONFIRM_TIME
+        self._state = 'CONFIRM_LOST'
+
+    def _do_confirm_lost(self):
+        """原地确认 LOST_CONFIRM_TIME: 期间球恢复则继续逼近, 确实丢了则重新开始扫描"""
+        if time.time() < self._lost_confirm_deadline:
+            return
+
+        if self._ball_fresh():
+            self.get_logger().info('原地确认: 球已恢复, 继续逼近')
+            self._state = 'ALIGN_X'
+            return
+
+        self.get_logger().warn(
+            f'原地确认 {LOST_CONFIRM_TIME:.0f}s 仍无球, 判定丢失, 通知 arm 重新开始扫描')
+        self._reset()
+
     def _do_back_off(self):
         """后退固定距离, 靠计时"""
         if time.time() >= self._move_deadline:
@@ -327,6 +433,11 @@ class ChassisArmBridge(Node):
     # ═══════════════════════════════════════════
     # 工具方法
     # ═══════════════════════════════════════════
+
+    def _speed_scale(self) -> float:
+        """读取速度调节因子 (每周期读, 支持 ros2 param set 实时生效)"""
+        s = float(self.get_parameter('speed_scale').value)
+        return s if s > 0.05 else 1.0
 
     def send_chassis_cmd(self, linear_x: float = 0.0, angular_z: float = 0.0):
         cmd = ChassisCmd()
@@ -347,6 +458,7 @@ class ChassisArmBridge(Node):
         self.stop_chassis()
         self.set_busy(False)
         self._state = 'IDLE'
+        self._busy_release_deadline = 0.0
         self.get_logger().info('底盘调整结束, 通知 arm_catch_node 重试')
 
     def destroy_node(self):
