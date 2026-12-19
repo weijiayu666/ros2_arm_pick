@@ -10,7 +10,7 @@
 抓球系统由 **差速轮底盘 + 5-DOF 机械臂 + 单目相机** 组成，运行于树莓派（aarch64），
 基于 **ROS2 Jazzy**。系统能够：
 
-1. 通过单目相机识别环境中的球形果实；
+1. 通过单目相机识别环境中的球形果实（检测器两套可切换：**YOLOv8 ncnn int8 默认**，**HSV 保留**）；
 2. 估计果实相对于机械臂基座（`base_link`）的三维坐标；
 3. 通过逆运动学求解机械臂抓取位姿，控制夹爪抓取果实；
 4. 当目标超出机械臂工作空间时，自动驱动底盘靠近目标，实现“底盘—机械臂”协同抓取。
@@ -24,12 +24,12 @@
 | 部件 | 型号/说明 | 连接方式 |
 |---|---|---|
 | 主控 | 树莓派（aarch64，ROS2 Jazzy） | — |
-| 机械臂 | jibot 5-DOF（5 个舵机 + 夹爪） | CH340 串口，by-path `usb-0:1.1`（`ttyUSB0`） |
-| 底盘 | 差速轮（2 电机，BDC 驱动器） | CH340 串口，by-path `usb-0:1.3`（`ttyUSB1`） |
+| 机械臂 | jibot 5-DOF（5 个舵机 + 夹爪） | CH340 串口，by-path `usb-0:1.3`（`ttyUSB1`） |
+| 底盘 | 差速轮（2 电机，BDC 驱动器） | CH340 串口，by-path `usb-0:1.1`（`ttyUSB0`） |
 | 相机 | USB 单目相机（640×480，安装于机械臂 `link4`） | USB（`ttyACM0` 视频接口） |
 
 > **串口注意**：机械臂与底盘均为 CH340 芯片，二者 `by-id` 相同、无法区分，必须使用 `by-path` 区分。
-> 当前接线：机械臂 `usb-0:1.1`，底盘 `usb-0:1.3`。
+> 当前接线：机械臂 `usb-0:1.3`，底盘 `usb-0:1.1`（插反会导致机械臂不动、底盘收到舵机指令，需按此对调）。
 
 ---
 
@@ -44,7 +44,8 @@
 | `target_msg` | 消息/服务包 | `Goal.msg`（目标位姿）、`GetGoal.srv`（获取抓取目标） |
 | `arm_interfaces` | 服务包 | `GetJointAngles.srv`（读关节角）、`SetJointAngle.srv`（设单关节角） |
 | `arm_pkg` | 功能包 | 机械臂驱动、抓取状态机、IK 求解 |
-| `vision_pkg` | 功能包 | 相机驱动、球检测定位、HSV 标定 |
+| `vision_pkg` | 功能包 | 相机驱动、HSV 球检测定位、HSV 标定工具（HSV 版保留可切换） |
+| `vision_yolo` | 功能包 | YOLOv8(ncnn int8) 球检测节点 + 模型（默认方案） |
 | `chassis_driver` | 功能包 | 底盘驱动、底盘-机械臂桥接 |
 | `my_robot_description` | 模型包 | URDF 模型（`base_link` + `link1`~`link5`） |
 
@@ -57,9 +58,14 @@
 | `opencv_camera_node` | vision_pkg | 相机驱动，发布 `/image_raw` |
 | `arm_joint_node` | arm_pkg | 机械臂串口驱动，收发关节角与夹爪指令 |
 | `chassis_driver_node` | chassis_driver | 底盘串口驱动，解析速度指令并回报状态 |
-| `ball_detector_node` | vision_pkg | 球检测 + 3D 定位 + 手眼变换 |
+| `yolo_detector_node` | vision_yolo | **默认**球检测 + 3D 定位 + 手眼变换（YOLOv8 ncnn int8，约 4~5Hz） |
 | `arm_catch_node` | arm_pkg | 抓取主状态机（扫描/居中/求解/抓取） |
 | `chassis_arm_bridge` | chassis_driver | 底盘-机械臂协作桥接（二分逼近靠近目标） |
+
+> 两版检测器二选一（接口完全一致，不可同时启动）：
+> - **YOLO 版**（默认）：`bringup.launch.py`，鲁棒性好、帧率约 4~5Hz；
+> - **HSV 版**（保留）：`bringup_hsv.launch.py`，OpenCV 逐帧检测约 30Hz，速度快但依赖光照，快速档自动放大 3 倍。
+> 切换只需换 launch 文件，抓取/底盘/扫描逻辑完全共用。
 
 ### 3.3 话题与服务
 
@@ -134,14 +140,27 @@ ALIGN_X（左右对准 x→0）──> MOVE_Y（朝目标 y 走当前偏差一�
 
 ## 5. 核心算法
 
-### 5.1 视觉球检测（`ball_detector_node`）
+### 5.1 视觉球检测（YOLO 默认 / HSV 保留）
+
+两版检测器接口一致（`/ball_pixel`、`/balls_pixel`、`/ball_pos`、`/get_goal`），由 launch 文件二选一。
+
+**YOLO 版（`vision_yolo/yolo_detector_node`，默认）**
+
+1. 模型：YOLOv8 训练后量化为 **ncnn int8**（416×416 输入，3549 anchors），置信度阈值 0.5、NMS 0.45；
+2. 推理在独立线程，回调只保存最新帧，发布频率 = 推理频率（树莓派上约 4~5Hz）；
+3. 锁定：与上次目标距离 < `max(1.5×直径, 60px)` 视为同一球，短暂丢失保持 1.0s；
+4. 像素直径 `d = (W + H) / 2`，深度 `depth = 0.041 × f_eq / d`。
+
+**HSV 版（`vision_pkg/ball_detector_node`，保留）**
 
 1. **HSV 阈值分割**：阈值从 `hsv_params.yaml` 加载，分离目标颜色；
 2. **形态学去噪/补缺**：腐蚀/膨胀去除孤立噪点，闭运算补全球面反光造成的缺口；
 3. **球心定位**：`cv2.distanceTransform` 距离变换，取全局最大峰值（离背景最远的点）= 球心；
    重叠球时全局最大峰值即**前方球**球心；
 4. **半径估算**：找包含球心的轮廓，取 `boundingRect` 外接矩形的内切圆 `min(w,h)/2` 作为球半径；
-5. **迟滞锁定**：两球深度相近时，仅在候选球明显更大（>15%）才切换目标，抑制识别框跳变。
+5. **迟滞锁定**：两球深度相近时，仅在候选球明显更大（>15%）才切换目标，抑制识别框跳变；
+6. **抗抖动**：单帧形状判定失败不会拉黑目标，需连续 3 帧失败才加入忽略列表（5s 固定过期）；
+   短暂丢失时继续发布上次位置 0.3s，避免近距离反光导致下游误判丢球。
 
 ### 5.2 深度估算（小孔成像）
 
@@ -151,7 +170,7 @@ ALIGN_X（左右对准 x→0）──> MOVE_Y（朝目标 y 走当前偏差一�
 depth = BALL_DIAMETER × f_eq / pixel_diameter
 ```
 
-其中 `BALL_DIAMETER = 0.040 m`，`f_eq = (fx + fy) / 2`，`pixel_diameter` 为球在图像中的像素直径。
+其中 `BALL_DIAMETER = 0.041 m`（YOLO 版默认值；HSV 版为 0.040 m），`f_eq = (fx + fy) / 2 ≈ 442.7`，`pixel_diameter` 为球在图像中的像素直径（YOLO 用 `(W+H)/2`，HSV 用拟合圆直径）。
 
 ### 5.3 手眼标定与坐标变换
 
@@ -200,14 +219,12 @@ depth = BALL_DIAMETER × f_eq / pixel_diameter
 
 ### 5.6 抓取深度分段补偿
 
-机械臂末端定位存在系统性误差，按识别出的 `base_link` 的 `z` 坐标做分段补偿（仅加在 IK 目标上，不参与工作范围判断）：
+机械臂末端定位存在系统性误差，在 IK 目标上加固定补偿（只影响 IK 目标，不参与工作范围判断与视觉解算）：
 
-| z 范围 | 补偿 |
-|---|---|
-| `z > 30 cm` | +0.7 cm |
-| `20 cm < z ≤ 30 cm` | +0.7 cm |
-| `15 cm ≤ z ≤ 20 cm` | +1.5 cm |
-| `z < 15 cm` | +2.0 cm |
+| 轴 | 补偿 | 说明 |
+|---|---|---|
+| y | +0.5 cm | 向前伸 |
+| z | -1.0 cm | 向下压 |
 
 ---
 
@@ -217,9 +234,11 @@ depth = BALL_DIAMETER × f_eq / pixel_diameter
 
 | 参数 | 值 | 说明 |
 |---|---|---|
-| 相机分辨率 | 640×480 | 需与内参标定一致 |
-| 球直径 | 0.040 m | 用于深度估算 |
-| HSV 阈值 | `hsv_params.yaml` | 含腐蚀/膨胀迭代、最小面积 |
+| 相机分辨率 | 640×480 / 30fps | 需与内参标定一致 |
+| 球直径 | 0.041 m（YOLO）/ 0.040 m（HSV） | 用于深度估算 |
+| YOLO 置信度 | 0.5 | `conf_thres`，NMS `0.45` |
+| YOLO 模型 | `vision_yolo/model/*.param/.bin` | YOLOv8 ncnn int8，416×416 |
+| HSV 阈值 | `hsv_params.yaml` | 含腐蚀/膨胀迭代、最小面积、圆形度 |
 
 ### 6.2 居中伺服
 
@@ -240,6 +259,15 @@ depth = BALL_DIAMETER × f_eq / pixel_diameter
 | `track_width` | 0.27 m |
 | `invert` / `swap_motors` | 默认 `true` |
 
+桥接逼近速度（开环计时）：
+
+| 项 | 值 |
+|---|---|
+| 慢速档 | `0.0329 × speed_scale(默认 1.2) ≈ 0.040 m/s` |
+| 快速档 | 慢速档 × `fast_gear_scale`（YOLO=1.0，HSV=3.0） |
+| 后退 | 0.18 m/s，固定不缩放 |
+| 到位置信 | 目标 y=20cm，±3cm 内判到位（不再蠕动） |
+
 ### 6.4 底盘串口指令（BDC 控制板）
 
 115200 8N1，文本命令，`\n` 结尾：
@@ -259,23 +287,52 @@ CSV 遥测流格式 `$M1,<14字段>,M2,<14字段>`，字段含电流、电压、
 
 ## 7. 启动方式
 
-> **首次使用前**：请先完成 [HSV 校准](#8-标定流程)（第 8 章），确保球检测阈值正确，再一键启动。否则球检测无法正确分割目标，后续抓取无从谈起。
+> **首次使用前**：使用 YOLO 版无需额外标定；使用 HSV 版请先完成 [HSV 校准](#8-标定流程)（第 8 章），否则球检测无法正确分割目标。
 
-### 7.1 一键启动
+### 7.0 编译
+
+```bash
+cd ~/dev_ws
+colcon build --symlink-install
+```
+
+- `vision_yolo` 依赖本地编译的 ncnn 静态库 `third_party/ncnn/build/src/libncnn.a`（仓库未包含，需先自行编译 ncnn）；
+- 树莓派内存有限，单独编译视觉包建议降低优化/并行度，避免 OOM：
+
+```bash
+colcon build --symlink-install --packages-select vision_yolo \
+  --cmake-args -DCMAKE_CXX_FLAGS_RELEASE="-O1 -DNDEBUG" --parallel-workers 1
+```
+
+### 7.1 一键启动（YOLO 版，默认）
 
 ```bash
 source /home/pi4/dev_ws/install/setup.bash
 ros2 launch arm_pkg bringup.launch.py
 ```
 
-### 7.2 单独调试（示例）
+### 7.2 一键启动（HSV 版，切换）
+
+```bash
+source /home/pi4/dev_ws/install/setup.bash
+ros2 launch arm_pkg bringup_hsv.launch.py
+```
+
+两版只有检测节点不同，抓取/底盘/扫描逻辑完全共用；HSV 版的快速档自动设为 3 倍（`fast_gear_scale=3.0`）。
+两版**不可同时启动**（会争抢 `/ball_pixel` 与 `/get_goal`）。
+
+### 7.3 单独调试（示例）
 
 ```bash
 # 仅机械臂 + 视觉，不启动底盘
 ros2 run vision_pkg opencv_camera_node
-ros2 run arm_pkg arm_joint_node --ros-args -p serial_port:=/dev/serial/by-path/...-usb-0:1.1:1.0-port0
-ros2 run vision_pkg ball_detector_node
+ros2 run arm_pkg arm_joint_node --ros-args -p serial_port:=/dev/serial/by-path/...-usb-0:1.3:1.0-port0
+ros2 run vision_yolo yolo_detector_node     # 或 ros2 run vision_pkg ball_detector_node
 ros2 run arm_pkg arm_catch_node
+
+# 只启动检测节点
+ros2 launch vision_yolo yolo_detector.launch.py   # YOLO
+ros2 launch vision_pkg ball_detector.launch.py    # HSV
 ```
 
 ---
@@ -284,7 +341,7 @@ ros2 run arm_pkg arm_catch_node
 
 | 标定项 | 工具/文件 | 说明 |
 |---|---|---|
-| HSV 阈值 | `ros2 run vision_pkg hsv_calibrator` | 拖动滑杆调参，`s` 保存到 `hsv_params.yaml`，`q` 退出 |
+| HSV 阈值（仅 HSV 版） | `ros2 run vision_pkg hsv_calibrator` | 拖动滑杆调参，`s` 保存（优先写入 `~/.config/vision_pkg/hsv_params.yaml`），`q` 退出；保存后重启检测节点生效 |
 | 相机内参 | `camera_intrinsic.xml` | 需与分辨率 640×480 匹配 |
 | 手眼标定 | `hand_eye_result.xml` | 相机（link4）到末端的手眼矩阵 |
 
@@ -320,7 +377,9 @@ ros2 run arm_pkg arm_catch_node
 
 ### 10.4 两个 CH340 串口无法区分
 
-机械臂与底盘均为 CH340 芯片，序列号相同，`by-id` 均为 `usb-1a86_USB_Serial`、无法区分，导致串口错乱。解决：必须用 `by-path` 区分（机械臂 `usb-0:1.1`，底盘 `usb-0:1.3`）。
+机械臂与底盘均为 CH340 芯片，序列号相同，`by-id` 均为 `usb-1a86_USB_Serial`、无法区分，导致串口错乱。解决：必须用 `by-path` 区分（机械臂 `usb-0:1.3`，底盘 `usb-0:1.1`）。
+
+> 2026-12 实测遇到：两根线插反（机械臂接 `1.1`、底盘接 `1.3`）时，`arm_joint_node` 的 `$SA`/`$GAA` 全部收到 `ERR BAD_CMD`，机械臂不动、`/joint_msg` 只有指令回显，`z` 被算到 -11cm；底盘则完全收不到指令，表现为“怎么都不前进”。对调两路串口后恢复。
 
 ### 10.5 同一电池给机械臂与树莓派供电导致重启
 
@@ -341,15 +400,11 @@ source /home/pi4/dev_ws/install/setup.bash
 ros2 launch arm_pkg bringup.launch.py
 ```
 
-观察球检测 GUI 窗口（需桌面环境，再开 2 个终端）：
+检测窗口由一键启动里的检测节点直接弹出（YOLO 版窗口名 `YOLO orange detector`，HSV 版 `Ball Detector`；需桌面/VNC 环境）。
 
-```bash
-# 终端 2
-ros2 run vision_pkg opencv_camera_node
-
-# 终端 3
-ros2 run vision_pkg ball_detector_node    # 弹出显示窗口
-```
+> 注意：一键启动已包含相机与检测节点，**不要**再单独启动 `opencv_camera_node` 或检测节点，
+> 否则会争抢 `/image_raw`、`/ball_pixel` 和 `/get_goal` 服务。只想单独看检测窗口时，
+> 用第 7.3 节的 `ros2 launch vision_yolo yolo_detector.launch.py`（或 HSV 的 `ball_detector.launch.py`）代替一键启动。
 
 观察数据（SSH 无桌面环境时，再开终端）：
 

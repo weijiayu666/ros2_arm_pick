@@ -66,6 +66,8 @@ class ChassisArmBridge(Node):
         # 速度调节因子: 缩放前进/转弯 (后退固定 BACK_OFF_SPEED), 运行时可用
         #   ros2 param set /chassis_arm_bridge speed_scale 1.5
         self.declare_parameter('speed_scale', 1.2)
+        # 快速档倍率: OpenCV/HSV 检测帧率高, 快速档可放到 3 倍; YOLO 低速检测保持 1.0
+        self.declare_parameter('fast_gear_scale', 1.0)
 
         # ── 内部状态 ──
         self._state = 'IDLE'  # IDLE | ALIGN_X | ALIGN_SETTLE | MOVE_Y | SETTLE | CONFIRM_LOST | BACK_OFF
@@ -115,7 +117,8 @@ class ChassisArmBridge(Node):
         self._timer = self.create_timer(0.05, self._state_machine)
 
         self.get_logger().info(
-            f'底盘桥接已启动 (离散二分逼近), speed_scale={self._speed_scale():.2f}')
+            f'底盘桥接已启动 (离散二分逼近), speed_scale={self._speed_scale():.2f}, '
+            f'fast_gear_scale={float(self.get_parameter("fast_gear_scale").value):.2f}')
 
     # ═══════════════════════════════════════════
     # 回调
@@ -315,7 +318,8 @@ class ChassisArmBridge(Node):
     def _start_move_y(self, y):
         """计算并开始移动: 远处走偏差一半, 快到位时改为固定 0.5s 小步"""
         err = y - self._y_target
-        base = FAST_LINEAR if abs(err) > GEAR_SWITCH else SLOW_LINEAR
+        fast = FAST_LINEAR * float(self.get_parameter('fast_gear_scale').value)
+        base = fast if abs(err) > GEAR_SWITCH else SLOW_LINEAR
         speed = base * self._speed_scale()
         direction = 1.0 if err > 0 else -1.0
         creep = abs(err) <= CREEP_ERR
@@ -394,6 +398,15 @@ class ChassisArmBridge(Node):
 
         y = self._ball_pos[1]
         self.get_logger().info(f'稳定后重测 y={y*100:.0f}cm')
+
+        # y 死区: 已接近目标 y 就直接判到位, 不再蠕动
+        # (近处测距有 ±1~2cm 抖动, 继续蠕动会形成 "前进↔后退" 极限环)
+        if abs(y - self._y_target) <= ARRIVE_TOL:
+            self.get_logger().info(
+                f'已接近目标 y (偏差 {abs(y - self._y_target)*100:.0f}cm '
+                f'≤ {ARRIVE_TOL*100:.0f}cm), 完成')
+            self._reset()
+            return
 
         if self._in_work_range():
             self.get_logger().info('已进入工作范围, 完成')

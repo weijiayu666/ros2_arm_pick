@@ -69,6 +69,7 @@ MIN_VERTICES = 0         # 多边形逼近最小顶点数: 方块=4, 圆/椭圆�
 LOCK_RADIUS_RATIO = 1.5    # 锁定半径 = 上一帧球直径 × 此系数
 LOCK_RADIUS_MIN = 60.0     # 锁定半径下限 (px), 球较小时也保持足够关联范围
 LOCK_HOLD_TIME = 1.0       # 目标球暂时丢失(被遮挡/移出)后保持锁定的时间 (s)
+LOST_PUBLISH_HOLD = 0.30   # 单帧/多帧丢失时继续发布上次位置的保持时间 (s): 避免近距离高光导致下游误判目标消失
 
 # 闭运算迭代次数: 先膨胀后腐蚀, 填补球 mask 的小缺口/裂缝
 # (球面反光/颜色不均导致分割缺块, 短轴内切圆半径会偏小, 框只圈住球的一部分)
@@ -79,6 +80,8 @@ EDGE_MARGIN = 2          # 贴边判定边距(px): 轮廓 bbox 距画面边小�
 TOO_BIG_MIN = 211        # 目标太大(≈直径211px, 对应 arm 的 TOO_CLOSE_AREA): 先输出触发后退, 不判形状
 IGNORE_MATCH_RATIO = 0.6 # 非球记忆匹配: 中心距离 < max(r1,r2)*此系数视为同一目标
 IGNORE_EXPIRE_TIME = 5.0 # 非球记忆过期(s): 目标移走后超时清理, 避免永久忽略
+IGNORE_CONFIRM_COUNT = 3 # 连续形状判定失败达到此次数才加入忽略列表 (单帧高光/反光不拉黑)
+IGNORE_CONFIRM_WINDOW = 1.0  # 连续失败的计数窗口 (s): 超过则重新计数
 
 
 class BallDetectorNode(Node):
@@ -99,6 +102,7 @@ class BallDetectorNode(Node):
         self._tracked = None         # 持久锁定目标 (cx, cy, pixel_diameter), 抓完当前球前不切换
         self._tracked_lost_at = None  # 锁定目标丢失时刻 (monotonic), None=未丢失
         self._ignored = []           # 已忽略的非球目标 [cx, cy, r, last_seen], 同位置不再重复识别
+        self._fail_candidates = []   # 连续判定失败的候选 [cx, cy, r, count, last_seen]
 
         self.image_sub = self.create_subscription(
             Image, '/image_raw', self.image_callback,
@@ -187,14 +191,39 @@ class BallDetectorNode(Node):
         balls = self._detect_balls(cv_image)
 
         if not balls:
-            self._latest_px = None
             # 锁定目标短时丢失(抓取瞬间遮挡/单帧丢帧): 保持锁定, 超时才释放
             if self._tracked is not None:
                 if self._tracked_lost_at is None:
                     self._tracked_lost_at = time.monotonic()
-                elif time.monotonic() - self._tracked_lost_at > LOCK_HOLD_TIME:
+                lost_dur = time.monotonic() - self._tracked_lost_at
+                # 短暂保持输出: 近距离反光/高光会让形状判定偶发失败, 这期间继续发布上次
+                # 锁定位置, 避免下游把单帧丢失当成"球消失"而中断抓取
+                if lost_dur <= LOST_PUBLISH_HOLD:
+                    tcx, tcy, tdiam = self._tracked
+                    self._latest_px = (tcx, tcy)
+                    px_msg = Float32MultiArray()
+                    px_msg.data = [float(tcx), float(tcy), float(tdiam)]
+                    self.pixel_pub.publish(px_msg)
+                    balls_msg = Float32MultiArray()
+                    balls_msg.data = [float(tcx), float(tcy), float(tdiam)]
+                    self.balls_pub.publish(balls_msg)
+                    base = self._pixel_to_base(tcx, tcy, tdiam)
+                    if base is not None:
+                        pos_msg = Float32MultiArray()
+                        pos_msg.data = [float(base[0]), float(base[1]), float(base[2])]
+                        self.pos_pub.publish(pos_msg)
+                    if self.has_display:
+                        cv2.rectangle(display, (0, 0), (display.shape[1], 30), (50, 50, 50), -1)
+                        cv2.putText(display, 'Ball lost - holding last position', (10, 22),
+                                    cv2.FONT_HERSHEY_SIMPLEX, 0.55, (0, 165, 255), 1)
+                        cv2.circle(display, (int(tcx), int(tcy)), 5, (0, 165, 255), 2)
+                        cv2.imshow('Ball Detector', display)
+                        cv2.waitKey(1)
+                    return
+                if lost_dur > LOCK_HOLD_TIME:
                     self._tracked = None
                     self._tracked_lost_at = None
+            self._latest_px = None
             # 无球时也发布哨兵, 让 arm_catch_node 知道检测节点已就绪, 否则永远不会触发无球扫描
             px_msg = Float32MultiArray()
             px_msg.data = [-1.0, -1.0, 0.0]
@@ -412,7 +441,7 @@ class BallDetectorNode(Node):
 
             # 完整可见且尺寸正常 → 形状判定
             if not self._is_ball_like(cnt):
-                self._remember_ignored(ccx, ccy, rr)  # 非球: 记住, 之后不再重新识别
+                self._note_fail(ccx, ccy, rr)  # 连续多次失败才拉黑, 单帧抖动忽略
                 continue
 
             pts = cnt.reshape(-1, 2).astype(np.float64)
@@ -436,12 +465,30 @@ class BallDetectorNode(Node):
 
     def _is_ignored(self, cx, cy, r):
         """判断目标是否与某个已忽略的非球匹配(位置接近视为同一目标)"""
-        now = time.monotonic()
         for g in self._ignored:
             if math.hypot(cx - g[0], cy - g[1]) < max(r, g[2]) * IGNORE_MATCH_RATIO:
-                g[3] = now
                 return True
         return False
+
+    def _note_fail(self, cx, cy, r):
+        """记录一次形状判定失败: 同一位置连续失败达到阈值才加入忽略列表
+
+        近距离高光/反光会造成单帧或几帧判定失败, 直接拉黑会让球在画面里
+        也检测不到(且在原地不动时永远不会过期), 这里要求连续失败才记住。
+        """
+        now = time.monotonic()
+        self._fail_candidates = [
+            c for c in self._fail_candidates if now - c[4] < IGNORE_CONFIRM_WINDOW]
+        for c in self._fail_candidates:
+            if math.hypot(cx - c[0], cy - c[1]) < max(r, c[2]) * IGNORE_MATCH_RATIO:
+                c[0], c[1], c[2] = cx, cy, r
+                c[3] += 1
+                c[4] = now
+                if c[3] >= IGNORE_CONFIRM_COUNT:
+                    self._fail_candidates.remove(c)
+                    self._remember_ignored(cx, cy, r)
+                return
+        self._fail_candidates.append([cx, cy, r, 1, now])
 
     def _remember_ignored(self, cx, cy, r):
         """记录一个已忽略的非球目标 (同位置后续不再重复识别)"""
